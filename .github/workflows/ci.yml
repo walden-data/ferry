@@ -226,3 +226,55 @@ jobs:
       - name: Pytest
         working-directory: integrations/dagster-ferry
         run: .venv/bin/python -m pytest tests -q
+
+  # Dagster floor test: pin dagster to the declared minimum (1.8.10) on a
+  # single Python (3.12) so the floor is exercised on every PR. The main
+  # matrix above runs the latest resolved dagster. This catches regressions
+  # where dagster-ferry uses an API added after the declared floor.
+  dagster-ferry-floor:
+    name: dagster-ferry floor (dagster==1.8.10, py 3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # dtolnay/rust-toolchain @ 1.85.1 branch (pinned to commit SHA)
+      - uses: dtolnay/rust-toolchain@85c23e28f7ccc75a9a153d45d385d94a85464876
+        with:
+          toolchain: "1.85.1"
+      # Swatinem/rust-cache v2
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      # actions/setup-python v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      # astral-sh/setup-uv v7
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+      - name: Build ferry-core wheel into isolated directory
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          command: build
+          args: --release --out ${{ runner.temp }}/ferry-wheels-floor
+          working-directory: crates/ferry-python
+      - name: Sync integration environment at dagster floor
+        working-directory: integrations/dagster-ferry
+        env:
+          ISOLATED_WHEELS_DIR: ${{ runner.temp }}/ferry-wheels-floor
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ferry_core_wheels=( "$ISOLATED_WHEELS_DIR"/ferry_core-*.whl )
+          if [ "${#ferry_core_wheels[@]}" -ne 1 ]; then
+            echo "Expected exactly one ferry-core wheel, found ${#ferry_core_wheels[@]}" >&2
+            exit 1
+          fi
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python "${ferry_core_wheels[0]}"
+          # Install dev deps, then downgrade dagster to the declared floor.
+          uv pip install --python .venv/bin/python -e ".[dev]"
+          uv pip install --python .venv/bin/python "dagster==1.8.10"
+      - name: Pytest at dagster floor
+        working-directory: integrations/dagster-ferry
+        run: .venv/bin/python -m pytest tests -q

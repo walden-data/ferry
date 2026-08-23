@@ -1,0 +1,1285 @@
+name: Release dagster-ferry
+
+# Secure release workflow for the `dagster-ferry` Python distribution
+# (pure-Python hatchling package: exactly 1 `py3-none-any` wheel + 1 sdist).
+#
+# This is a SEPARATE workflow from `release.yml` (ferry-core). It creates
+# an independent trust boundary. It has its own tag namespace
+# `dagster-ferry-v*` (never `v*`), its own GitHub environments
+# (`testpypi-dagster-ferry` and `pypi-dagster-ferry`), and its own
+# PyPI/TestPyPI Trusted Publisher registrations (project `dagster-ferry`).
+#
+# The ferry-core `release.yml` is intentionally untouched; this workflow
+# does not parameterize or extend it.
+#
+# - Manual `workflow_dispatch` (dry_run default true) builds, validates,
+#   and runs e2e checks. A dry run does NOT require ferry-core on PyPI
+#   and does NOT enable any publish job. With dry_run unchecked it also
+#   runs the ferry-core gate and publishes to TestPyPI only.
+# - `dagster-ferry-v*` tag *push* events run the full chain: build,
+#   validate, ferry-core gate, compatibility matrix, sdist install,
+#   publish to production PyPI, and verify. A manual dispatch against a
+#   tag ref cannot trigger production publication because every
+#   production job also requires `github.event_name == 'push'`.
+#
+# - Job-level OIDC (id-token: write) is granted only on the publish jobs.
+#   Default workflow permissions are `contents: read`.
+# - The `pypi-dagster-ferry` environment MUST have a required independent
+#   reviewer, prevent self-review, disable admin bypass, and restrict
+#   deployments to `dagster-ferry-v*` tags only (NOT "all tagged refs").
+#   See docs/RELEASING-dagster-ferry.md.
+#
+# - A validation job checks strict metadata, wheel contents, version
+#   consistency, and enforces the exact expected distribution matrix
+#   (exactly 1 pure-Python wheel + 1 sdist). It rejects unsafe archive
+#   members (duplicate names, absolute paths, `..`, symlinks). It
+#   computes a SHA-256 manifest and runs a clean-environment import
+#   smoke test before any publication.
+#
+# - A `check-ferry-core` gate job fails the release if
+#   `ferry-core>=0.2.0` is not available on production PyPI. It builds a
+#   manifest of every non-yanked ferry-core release file and its trusted
+#   SHA-256 digest. Each downstream cell downloads the interpreter
+#   compatible ferry-core wheel and verifies its filename and digest
+#   against the gate manifest. It then installs that local verified
+#   wheel with `--no-index --no-deps`. The gate is skipped on dry runs
+#   so pre-ferry-core build validation works. Both publish jobs, the
+#   compatibility matrix, and the sdist install `needs:` this gate.
+#
+# - Publish jobs verify the manifest and enforce that the directory
+#   contains exactly the manifest subjects before uploading. This
+#   cryptographically binds the validated bytes to the published bytes.
+#   Production publish also verifies the tagged commit is reachable from
+#   origin/main. Neither publish job uses `skip-existing`: duplicates
+#   fail loudly on both indexes.
+#
+# - PEP 740 digital attestations are generated and uploaded by the
+#   official PyPA publishing action for both PyPI and TestPyPI.
+# - Post-PyPI verification downloads the validated manifest, queries
+#   PyPI JSON for the exact two filenames and SHA-256 digests, and
+#   requires equality. It then runs the official `pypi-attestations`
+#   verifier (pinned to an exact version) to cryptographically verify
+#   the attestation signature, Fulcio certificate chain, subject
+#   digest, and Rekor transparency evidence. The `--repository` flag
+#   enforces the expected repository identity. Verification fails closed
+#   after bounded retries.
+# - A compatibility matrix job installs the validated artifacts across
+#   Python 3.10-3.13 x Dagster {1.8.10, latest} and runs the network-free
+#   e2e suite from a neutral cwd.
+#
+# All third-party actions are pinned to immutable commit SHAs with
+# human-readable version comments. Update them deliberately via a
+# reviewed PR. The SHAs are reused from `release.yml` where the actions
+# overlap.
+#
+# Required external setup is documented in docs/RELEASING-dagster-ferry.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and validate only. Do not publish to TestPyPI."
+        required: false
+        type: boolean
+        default: true
+  push:
+    tags:
+      - "dagster-ferry-v*"
+
+# Default permissions are least-privilege. Publish jobs grant
+# id-token: write at the job level for OIDC Trusted Publishing.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Pin uv to an exact reviewed version (matches release.yml).
+  UV_VERSION: "0.12.5"
+  # Pin maturin to an exact reviewed version (matches release.yml) for
+  # the dry-run local ferry-core build.
+  MATURIN_VERSION: "1.14.1"
+
+jobs:
+  # -------------------------------------------------------------------
+  # Build: produce the pure-Python wheel + sdist once with hatchling.
+  # -------------------------------------------------------------------
+  build:
+    name: Build dagster-ferry wheel + sdist
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # actions/setup-python v7.0.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      # astral-sh/setup-uv v10.0.1: cache disabled for release reproducibility.
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - name: Build wheel + sdist
+        working-directory: integrations/dagster-ferry
+        # Pin the complete build toolchain via --build-constraints so the
+        # isolated build resolves only the reviewed, hash-locked versions
+        # from build-constraints.txt.
+        run: uv build --out-dir dist-dist --build-constraints ${{ github.workspace }}/.github/workflows/build-constraints.txt --require-hashes --default-index https://pypi.org/simple/ --no-config
+      - name: List built artifacts
+        working-directory: integrations/dagster-ferry
+        run: find dist-dist -type f | sort
+      # actions/upload-artifact v4.6.2
+      - name: Upload artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-dagster-ferry
+          path: integrations/dagster-ferry/dist-dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  # -------------------------------------------------------------------
+  # Validation: run before any publication. Downloads the build
+  # artifact, validates metadata, contents, version consistency, and
+  # the exact expected 2-file distribution matrix. Rejects unsafe
+  # archive members. Computes a SHA-256 manifest. Publish jobs verify
+  # the manifest.
+  # -------------------------------------------------------------------
+  validate:
+    name: Validate artifacts
+    runs-on: ubuntu-latest
+    needs: [build]
+    permissions:
+      contents: read
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # actions/setup-python v7.0.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      # astral-sh/setup-uv v10.0.1: cache disabled.
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      # actions/download-artifact v4.3.0
+      - name: Download built artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist-dagster-ferry
+          path: dist
+      - name: List downloaded artifacts
+        run: find dist -type f | sort
+      - name: Strict metadata and artifact validation
+        env:
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          uv pip install --system "twine==7.0.0" "packaging==25.0"
+          python - <<'PY'
+          import glob, hashlib, os, posixpath, re, shutil, sys, tarfile, zipfile
+          from email.parser import Parser
+          from pathlib import Path, PurePosixPath
+          from packaging.requirements import Requirement
+          from packaging.utils import canonicalize_name, parse_wheel_filename, parse_sdist_filename
+          from packaging.version import Version
+
+          ALLOWED_REQUIRES_DIST = {"dagster>=1.8.10", "ferry-core>=0.2.0"}
+          ALLOWED_REQUIRES_PYTHON = ">=3.10"
+
+          def _validate_requires_dist(meta_text, basename):
+              msg = Parser().parsestr(meta_text)
+              requires = msg.get_all("Requires-Dist") or []
+              seen = set()
+              for req_str in requires:
+                  req = Requirement(req_str)
+                  if req.marker is not None:
+                      if not str(req.marker).startswith("extra"):
+                          print(f"FAIL: {basename} non-extra marker: {req_str}", file=sys.stderr)
+                          sys.exit(1)
+                      continue
+                  if req.extras:
+                      print(f"FAIL: {basename} extras: {req_str}", file=sys.stderr)
+                      sys.exit(1)
+                  canon = canonicalize_name(req.name)
+                  if canon in seen:
+                      print(f"FAIL: {basename} duplicate: {canon}", file=sys.stderr)
+                      sys.exit(1)
+                  seen.add(canon)
+                  canon_str = f"{req.name}{req.specifier}"
+                  if canon_str not in ALLOWED_REQUIRES_DIST:
+                      print(f"FAIL: {basename} {canon_str!r} not in allowlist", file=sys.stderr)
+                      sys.exit(1)
+              if len(seen) != len(ALLOWED_REQUIRES_DIST):
+                  print(f"FAIL: {basename} {len(seen)} runtime deps, expected {len(ALLOWED_REQUIRES_DIST)}", file=sys.stderr)
+                  sys.exit(1)
+
+          def _validate_requires_python(meta_text, basename):
+              msg = Parser().parsestr(meta_text)
+              rp = msg.get("Requires-Python")
+              if rp is None:
+                  print(f"FAIL: {basename} missing Requires-Python", file=sys.stderr)
+                  sys.exit(1)
+              if rp.strip() != ALLOWED_REQUIRES_PYTHON:
+                  print(f"FAIL: {basename} Requires-Python {rp!r} != {ALLOWED_REQUIRES_PYTHON!r}", file=sys.stderr)
+                  sys.exit(1)
+
+          def _check_archive_safety(names, basename, *, sdist_root=None):
+              """Reject unsafe archive members: duplicate names, absolute
+              paths, ``..`` components, backslashes, NULs, and (for
+              sdists) symlinks, hardlinks, devices, and members outside
+              the single expected sdist root.
+              """
+              seen = set()
+              for name in names:
+                  if name in seen:
+                      print(f"FAIL: {basename} duplicate member: {name}", file=sys.stderr)
+                      sys.exit(1)
+                  seen.add(name)
+                  if "\\" in name:
+                      print(f"FAIL: {basename} backslash in member: {name}", file=sys.stderr)
+                      sys.exit(1)
+                  if "\x00" in name:
+                      print(f"FAIL: {basename} NUL in member: {name}", file=sys.stderr)
+                      sys.exit(1)
+                  if name.startswith("/"):
+                      print(f"FAIL: {basename} absolute path: {name}", file=sys.stderr)
+                      sys.exit(1)
+                  parts = PurePosixPath(name).parts
+                  if ".." in parts or "." in parts:
+                      print(f"FAIL: {basename} dot/dotdot in member: {name}", file=sys.stderr)
+                      sys.exit(1)
+                  if sdist_root is not None:
+                      if not (name == sdist_root or name.startswith(sdist_root + "/")):
+                          print(f"FAIL: {basename} member outside sdist root: {name}", file=sys.stderr)
+                          sys.exit(1)
+
+          # Determine the expected version from _version.py.
+          version_py = Path("integrations/dagster-ferry/dagster_ferry/_version.py").read_text()
+          vmatch = re.search(r'__version__\s*=\s*"([^"]+)"', version_py)
+          if not vmatch:
+              print("Could not parse __version__ from _version.py", file=sys.stderr)
+              sys.exit(1)
+          source_version = vmatch.group(1)
+          expected_version = Version(source_version)
+          expected_name = canonicalize_name("dagster-ferry")
+
+          pyproject = Path("integrations/dagster-ferry/pyproject.toml").read_text()
+          pvm = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.MULTILINE)
+          if not pvm or pvm.group(1) != source_version:
+              print(f"pyproject version mismatch vs _version.py {source_version}", file=sys.stderr)
+              sys.exit(1)
+
+          ref = os.environ.get("GITHUB_REF", "")
+          tag_version = None
+          if ref.startswith("refs/tags/dagster-ferry-v"):
+              tag_version = ref[len("refs/tags/dagster-ferry-v"):]
+              if tag_version != source_version:
+                  print(f"MISMATCH: tag {tag_version} != source {source_version}", file=sys.stderr)
+                  sys.exit(1)
+              if Version(tag_version) != expected_version:
+                  print(f"MISMATCH: tag normalizes to {Version(tag_version)} != {expected_version}", file=sys.stderr)
+                  sys.exit(1)
+
+          all_files = sorted(glob.glob("dist/**/*.whl", recursive=True)
+                             + glob.glob("dist/**/*.tar.gz", recursive=True))
+          if not all_files:
+              print("No distribution files found", file=sys.stderr)
+              sys.exit(1)
+
+          basenames = [Path(f).name for f in all_files]
+          if len(basenames) != len(set(basenames)):
+              print(f"Duplicate basenames: {sorted(set(b for b in basenames if basenames.count(b)>1))}", file=sys.stderr)
+              sys.exit(1)
+          for b in basenames:
+              if b.startswith("-"):
+                  print(f"Leading-dash filename: {b}", file=sys.stderr)
+                  sys.exit(1)
+          if len(all_files) != 2:
+              print(f"Expected exactly 2 distributions, got {len(all_files)}", file=sys.stderr)
+              sys.exit(1)
+
+          seen_sdist = False
+          seen_wheel = False
+          versions = set()
+          names = set()
+
+          for fpath in all_files:
+              basename = Path(fpath).name
+
+              if basename.endswith(".whl"):
+                  if seen_wheel:
+                      print("Multiple wheels found", file=sys.stderr)
+                      sys.exit(1)
+                  seen_wheel = True
+                  wname, wver, wbuild, wtags = parse_wheel_filename(basename)
+                  wname = canonicalize_name(wname)
+                  wver = Version(str(wver))
+                  if len(wtags) != 1:
+                      print(f"Expected 1 wheel tag in {basename}, got {len(wtags)}", file=sys.stderr)
+                      sys.exit(1)
+                  tag = next(iter(wtags))
+                  if tag.interpreter != "py3" or tag.abi != "none" or tag.platform != "any":
+                      print(f"Wheel must be py3-none-any, got {tag.interpreter}-{tag.abi}-{tag.platform} in {basename}", file=sys.stderr)
+                      sys.exit(1)
+
+                  with zipfile.ZipFile(fpath) as z:
+                      names_in_wheel = z.namelist()
+                      _check_archive_safety(names_in_wheel, basename)
+                      meta_names = [n for n in names_in_wheel if n.endswith(".dist-info/METADATA")]
+                      if len(meta_names) != 1:
+                          print(f"Expected 1 METADATA in {basename}, got {len(meta_names)}", file=sys.stderr)
+                          sys.exit(1)
+                      meta = z.read(meta_names[0]).decode()
+                      for req in ["dagster_ferry/__init__.py", "dagster_ferry/_resource.py",
+                                   "dagster_ferry/_assets.py", "dagster_ferry/_version.py",
+                                   "dagster_ferry/py.typed"]:
+                          if req not in names_in_wheel:
+                              print(f"MISSING {req} in {basename}", file=sys.stderr)
+                              sys.exit(1)
+                      for n in names_in_wheel:
+                          if n.startswith("dagster_ferry/_native.") and (n.endswith(".so") or n.endswith(".dylib") or n.endswith(".pyd")):
+                              print(f"Compiled native lib in pure-Python wheel: {n}", file=sys.stderr)
+                              sys.exit(1)
+                      vsrc = z.read("dagster_ferry/_version.py").decode()
+                      pvm2 = re.search(r'__version__\s*=\s*"([^"]+)"', vsrc)
+                      if not pvm2:
+                          print(f"Could not parse __version__ from _version.py in {basename}", file=sys.stderr)
+                          sys.exit(1)
+                      if Version(pvm2.group(1)) != expected_version:
+                          print(f"_version.py mismatch in {basename}: {pvm2.group(1)} != {source_version}", file=sys.stderr)
+                          sys.exit(1)
+                      if "Name: dagster-ferry" not in meta:
+                          print(f"METADATA Name not dagster-ferry in {basename}", file=sys.stderr)
+                          sys.exit(1)
+                      if f"Version: {source_version}" not in meta:
+                          print(f"METADATA Version mismatch in {basename}", file=sys.stderr)
+                          sys.exit(1)
+                      _validate_requires_dist(meta, basename)
+                      _validate_requires_python(meta, basename)
+                      for marker in ("file://", "@ ", "../../crates", "editable", "path:"):
+                          if marker in meta:
+                              print(f"Local-path marker {marker!r} in METADATA of {basename}", file=sys.stderr)
+                              sys.exit(1)
+                  names.add(wname)
+                  versions.add(wver)
+
+              elif basename.endswith(".tar.gz"):
+                  if seen_sdist:
+                      print("Multiple sdists found", file=sys.stderr)
+                      sys.exit(1)
+                  seen_sdist = True
+                  sname, sver = parse_sdist_filename(basename)
+                  sname = canonicalize_name(sname)
+                  sver = Version(str(sver))
+
+                  with tarfile.open(fpath) as t:
+                      members = t.getmembers()
+                      member_names = [m.name for m in members]
+                      sdist_root = f"dagster_ferry-{source_version}"
+                      _check_archive_safety(member_names, basename, sdist_root=sdist_root)
+                      # Reject symlinks, hardlinks, devices in sdist.
+                      for m in members:
+                          if m.issym() or m.islnk() or not (m.isfile() or m.isdir()):
+                              print(f"FAIL: {basename} non-regular member: {m.name} (type={m.type})", file=sys.stderr)
+                              sys.exit(1)
+                      meta_members = [m for m in members if m.name.endswith("PKG-INFO")]
+                      if len(meta_members) != 1:
+                          print(f"Expected 1 PKG-INFO in {basename}, got {len(meta_members)}", file=sys.stderr)
+                          sys.exit(1)
+                      meta = t.extractfile(meta_members[0]).read().decode()
+                      if not any(n.endswith("dagster_ferry/__init__.py") for n in member_names):
+                          print(f"MISSING dagster_ferry/__init__.py in {basename}", file=sys.stderr)
+                          sys.exit(1)
+                      if not any(n.endswith("README.md") for n in member_names):
+                          print(f"MISSING README.md in {basename}", file=sys.stderr)
+                          sys.exit(1)
+                      if not any("/tests/test_e2e_installed.py" in n for n in member_names):
+                          print(f"MISSING tests/test_e2e_installed.py in {basename}", file=sys.stderr)
+                          sys.exit(1)
+                      for member in members:
+                          if member.name.endswith("dagster_ferry/_version.py"):
+                              src = t.extractfile(member).read().decode()
+                              pvm3 = re.search(r'__version__\s*=\s*"([^"]+)"', src)
+                              if not pvm3:
+                                  print(f"Could not parse __version__ from sdist {basename}", file=sys.stderr)
+                                  sys.exit(1)
+                              if Version(pvm3.group(1)) != expected_version:
+                                  print(f"_version.py mismatch in {basename}: {pvm3.group(1)} != {source_version}", file=sys.stderr)
+                                  sys.exit(1)
+                              break
+                      if "Name: dagster-ferry" not in meta:
+                          print(f"PKG-INFO Name not dagster-ferry in {basename}", file=sys.stderr)
+                          sys.exit(1)
+                      if f"Version: {source_version}" not in meta:
+                          print(f"PKG-INFO Version mismatch in {basename}", file=sys.stderr)
+                          sys.exit(1)
+                      _validate_requires_dist(meta, basename)
+                      _validate_requires_python(meta, basename)
+                      for marker in ("file://", "@ ", "../../crates", "editable", "path:"):
+                          if marker in meta:
+                              print(f"Local-path marker {marker!r} in PKG-INFO of {basename}", file=sys.stderr)
+                              sys.exit(1)
+                      pyproject_members = [m for m in members if m.name.endswith("pyproject.toml")]
+                      if len(pyproject_members) != 1:
+                          print(f"Expected 1 pyproject.toml in sdist, got {len(pyproject_members)}", file=sys.stderr)
+                          sys.exit(1)
+                      pp_src = t.extractfile(pyproject_members[0]).read().decode()
+                      if "[tool.uv.sources]" not in pp_src:
+                          print("pyproject.toml in sdist has no [tool.uv.sources] (unexpected)", file=sys.stderr)
+                          sys.exit(1)
+                  names.add(sname)
+                  versions.add(sver)
+
+              else:
+                  print(f"Unexpected extension: {basename}", file=sys.stderr)
+                  sys.exit(1)
+
+          if not seen_wheel or not seen_sdist:
+              print("Missing wheel or sdist", file=sys.stderr)
+              sys.exit(1)
+          if names != {expected_name}:
+              print(f"Unexpected project name(s): {names} (expected {expected_name})", file=sys.stderr)
+              sys.exit(1)
+          if len(versions) != 1:
+              print(f"Multiple versions found: {versions}", file=sys.stderr)
+              sys.exit(1)
+          found_version = next(iter(versions))
+          if str(found_version) != source_version:
+              print(f"Version mismatch: {found_version} != {source_version}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Validated {len(all_files)} distribution(s): name={expected_name} version={source_version}")
+          print("Allowlist: 1 pure-Python wheel (py3-none-any) + 1 sdist = 2 total")
+          if tag_version:
+              print(f"Tag version: {tag_version}")
+          print("Version, matrix, and metadata consistency: OK")
+
+          # Stage allowlisted files into a fresh dist-final/.
+          final_dir = Path("dist-final")
+          if final_dir.exists():
+              shutil.rmtree(final_dir)
+          final_dir.mkdir()
+          staged = []
+          for fpath in all_files:
+              dest = final_dir / Path(fpath).name
+              shutil.copy(fpath, dest)
+              staged.append(dest)
+          manifest = final_dir / "SHA256SUMS"
+          with manifest.open("w") as f:
+              for path in sorted(staged):
+                  digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                  f.write(f"{digest}  {path.name}\n")
+          print("\nSHA-256 manifest:")
+          print(manifest.read_text())
+          PY
+
+      - name: twine check --strict
+        run: twine check --strict dist-final/*.whl dist-final/*.tar.gz
+
+      - name: Clean-environment sdist portability install (--no-deps)
+        run: |
+          # Prove the sdist installs portably with --no-deps. pip ignores
+          # [tool.uv.sources] (a uv-only table). We cannot import
+          # dagster_ferry (its __init__ imports ferry-core, not on any
+          # index yet), so we verify the install location via
+          # importlib.metadata.
+          uv venv "$RUNNER_TEMP/portable-env"
+          . "$RUNNER_TEMP/portable-env/bin/activate"
+          uv pip install --no-deps dist-final/dagster_ferry-*.tar.gz
+          python - <<'PY'
+          import importlib.metadata as md
+          import os, re
+          dist = md.distribution("dagster-ferry")
+          init_file = dist.locate_file("dagster_ferry/__init__.py")
+          init_path = os.path.abspath(init_file)
+          if "/portable-env/" not in init_path:
+              print(f"FAIL: dagster_ferry not inside portable-env: {init_path}", flush=True)
+              raise SystemExit(1)
+          workspace = os.environ.get("GITHUB_WORKSPACE", "")
+          if workspace and workspace in init_path:
+              print(f"FAIL: dagster_ferry resolves into the checkout: {init_path}", flush=True)
+              raise SystemExit(1)
+          version_file = os.path.join(os.path.dirname(init_path), "_version.py")
+          vsrc = open(version_file).read()
+          m = re.search(r'__version__\s*=\s*"([^"]+)"', vsrc)
+          assert m, f"could not parse __version__ from {version_file}"
+          print("portable install OK:", m.group(1), "at", init_path)
+          PY
+
+      # Upload the validated artifact set as a single immutable artifact.
+      - name: Upload validated dists + manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: validated-dists
+          path: dist-final/
+          if-no-files-found: error
+          retention-days: 14
+
+  # -------------------------------------------------------------------
+  # Dry-run compatibility: runs only on dry_run=true. Builds a local
+  # ferry-core wheel from the checkout, installs the validated
+  # dagster-ferry wheel, and runs the e2e suite from a neutral cwd.
+  # -------------------------------------------------------------------
+  dry-run-compat:
+    name: Dry-run compatibility (local ferry-core, py 3.12)
+    runs-on: ubuntu-latest
+    needs: [validate]
+    if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - name: Build local ferry-core wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          version: ${{ env.MATURIN_VERSION }}
+          command: build
+          args: --release --out ${{ runner.temp }}/ferry-core-local
+          working-directory: crates/ferry-python
+      - name: Download validated dists
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: validated-dists
+          path: dist
+      - name: Install validated wheel + local ferry-core and run e2e
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ferry_core_wheels=( "$RUNNER_TEMP"/ferry-core-local/ferry_core-*.whl )
+          if [ "${#ferry_core_wheels[@]}" -ne 1 ]; then
+            echo "Expected exactly one ferry-core wheel, found ${#ferry_core_wheels[@]}" >&2
+            exit 1
+          fi
+          uv venv dryrun-env
+          . dryrun-env/bin/activate
+          uv pip install "dagster>=1.8.10" "duckdb>=0.10" "pytest>=8" "${ferry_core_wheels[0]}"
+          uv pip install --no-deps dist/dagster_ferry-*-py3-none-any.whl
+          cd "$RUNNER_TEMP"
+          python -m pytest "$GITHUB_WORKSPACE/integrations/dagster-ferry/tests/test_e2e_installed.py" -q
+
+  # -------------------------------------------------------------------
+  # Ferry-core availability gate. Builds an immutable manifest of every
+  # non-yanked ferry-core release file and its trusted SHA-256 digest.
+  # Each downstream cell downloads the compatible wheel, verifies its
+  # digest against this manifest, and installs the local verified
+  # wheel with --no-index --no-deps. The gate is skipped on dry runs.
+  # -------------------------------------------------------------------
+  check-ferry-core:
+    name: Gate on ferry-core>=0.2.0 from PyPI
+    runs-on: ubuntu-latest
+    needs: [validate]
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+    permissions:
+      contents: read
+    outputs:
+      ferry-core-version: ${{ steps.ferry_core_version.outputs.version }}
+      ferry-core-manifest: ${{ steps.ferry_core_version.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download validated dists
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: validated-dists
+          path: dist
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - name: Query PyPI for ferry-core>=0.2.0 and build digest manifest
+        id: ferry_core_version
+        run: |
+          set -euo pipefail
+          uv pip install --system "packaging==25.0"
+          python - <<'PY'
+          import base64, hashlib, json, os, sys, urllib.request
+          from packaging.version import Version
+          from urllib.error import HTTPError
+
+          url = "https://pypi.org/pypi/ferry-core/json"
+          try:
+              with urllib.request.urlopen(url, timeout=30) as resp:
+                  data = json.load(resp)
+          except HTTPError as e:
+              if e.code == 404:
+                  print("FAIL: ferry-core is not registered on PyPI (404). Publish ferry-core first.", flush=True)
+                  sys.exit(1)
+              raise
+
+          releases = data.get("releases", {})
+          # Select the highest version >=0.2.0 that has at least one
+          # non-yanked file. A version whose files are all yanked is
+          # excluded entirely.
+          eligible = []
+          for v_str, files in releases.items():
+              if Version(v_str) < Version("0.2.0"):
+                  continue
+              non_yanked = [f for f in files if not f.get("yanked", False)]
+              if non_yanked:
+                  eligible.append((Version(v_str), v_str, non_yanked))
+          if not eligible:
+              print("FAIL: no ferry-core release >=0.2.0 with non-yanked files on PyPI.", flush=True)
+              sys.exit(1)
+          eligible.sort(key=lambda x: x[0])
+          chosen_ver, chosen_str, chosen_files = eligible[-1]
+
+          # Build a manifest of every non-yanked file: filename -> sha256.
+          manifest = {}
+          for f in chosen_files:
+              fname = f["filename"]
+              sha = f.get("digests", {}).get("sha256", "")
+              if not sha:
+                  print(f"FAIL: ferry-core {chosen_str} file {fname} has no sha256 digest", flush=True)
+                  sys.exit(1)
+              manifest[fname] = sha
+
+          print(f"OK: ferry-core {chosen_str} is available on PyPI (>=0.2.0)")
+          print(f"Manifest has {len(manifest)} non-yanked files")
+
+          # Write the manifest to a file and encode it as a job output.
+          with open("ferry-core-manifest.json", "w") as mf:
+              json.dump({"version": chosen_str, "files": manifest}, mf, sort_keys=True)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"version={chosen_str}\n")
+          # Encode the manifest as base64 for passing through job outputs.
+          manifest_b64 = base64.b64encode(json.dumps({"version": chosen_str, "files": manifest}, sort_keys=True).encode()).decode()
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"manifest={manifest_b64}\n")
+          PY
+      - name: Download, verify, and install ferry-core wheel for gate
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import base64, hashlib, json, os, sys, urllib.request
+          from packaging.tags import Tag, compatible_tags
+          from packaging.utils import parse_wheel_filename
+
+          manifest = json.loads(base64.b64decode(os.environ["FERRY_CORE_MANIFEST"]))
+          version = manifest["version"]
+          files = manifest["files"]
+
+          # Select the interpreter-compatible wheel for this runner (py 3.12 on x86_64 Linux).
+          from packaging.tags import sys_tags
+          sys_tag_set = set(sys_tags())
+          best = None
+          for fname, sha in files.items():
+              if not fname.endswith(".whl"):
+                  continue
+              try:
+                  wname, wver, wbuild, wtags = parse_wheel_filename(fname)
+              except Exception:
+                  continue
+              for tag in wtags:
+                  if tag in sys_tag_set:
+                      best = (fname, sha)
+                      break
+              if best:
+                  break
+          if best is None:
+              # Fall back to sdist if no compatible wheel.
+              sdist_files = [(f, s) for f, s in files.items() if f.endswith(".tar.gz")]
+              if sdist_files:
+                  best = sdist_files[0]
+              else:
+                  print("FAIL: no compatible ferry-core wheel or sdist for this runner", flush=True)
+                  sys.exit(1)
+
+          fname, expected_sha = best
+          # Download the file from PyPI and verify its digest.
+          url = f"https://pypi.org/packages/source/f/ferry-core/{fname}" if fname.endswith(".tar.gz") else None
+          if url is None:
+              # Find the URL from PyPI JSON.
+              with urllib.request.urlopen(f"https://pypi.org/pypi/ferry-core/{version}/json", timeout=30) as resp:
+                  data = json.load(resp)
+              for f in data.get("urls", []):
+                  if f["filename"] == fname:
+                      url = f["url"]
+                      break
+          if url is None:
+              print(f"FAIL: could not find download URL for {fname}", flush=True)
+              sys.exit(1)
+
+          print(f"Downloading {fname} from {url}")
+          urllib.request.urlretrieve(url, f"/tmp/{fname}")
+          actual_sha = hashlib.sha256(open(f"/tmp/{fname}", "rb").read()).hexdigest()
+          if actual_sha != expected_sha:
+              print(f"FAIL: {fname} digest mismatch. Downloaded={actual_sha} manifest={expected_sha}", flush=True)
+              sys.exit(1)
+          print(f"OK: {fname} digest verified ({actual_sha[:16]}...)")
+
+          # Install the verified local wheel with --no-index --no-deps.
+          import subprocess
+          subprocess.check_call(["uv", "venv", "gate-env"])
+          subprocess.check_call(["uv", "pip", "install", "--python", "gate-env/bin/python",
+                                 "--no-index", "--no-deps", f"/tmp/{fname}"])
+          # Verify import works.
+          subprocess.check_call(["gate-env/bin/python", "-c",
+                                 "import ferry; import ferry._native; print('ferry-core import OK', ferry.__version__)"])
+          PY
+        env:
+          FERRY_CORE_MANIFEST: ${{ steps.ferry_core_version.outputs.manifest }}
+      - name: Run e2e fixture against verified ferry-core
+        env:
+          FERRY_CORE_MANIFEST: ${{ steps.ferry_core_version.outputs.manifest }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import base64, hashlib, json, os, sys, urllib.request
+          from packaging.utils import parse_wheel_filename
+
+          manifest = json.loads(base64.b64decode(os.environ["FERRY_CORE_MANIFEST"]))
+          version = manifest["version"]
+          files = manifest["files"]
+          from packaging.tags import sys_tags
+          sys_tag_set = set(sys_tags())
+          best = None
+          for fname, sha in files.items():
+              if not fname.endswith(".whl"):
+                  continue
+              try:
+                  wname, wver, wbuild, wtags = parse_wheel_filename(fname)
+              except Exception:
+                  continue
+              for tag in wtags:
+                  if tag in sys_tag_set:
+                      best = (fname, sha)
+                      break
+              if best:
+                  break
+          if best is None:
+              sdist_files = [(f, s) for f, s in files.items() if f.endswith(".tar.gz")]
+              if sdist_files:
+                  best = sdist_files[0]
+              else:
+                  print("FAIL: no compatible ferry-core wheel for this runner", flush=True)
+                  sys.exit(1)
+          fname, expected_sha = best
+          # Download and verify.
+          with urllib.request.urlopen(f"https://pypi.org/pypi/ferry-core/{version}/json", timeout=30) as resp:
+              data = json.load(resp)
+          url = next(f["url"] for f in data.get("urls", []) if f["filename"] == fname)
+          urllib.request.urlretrieve(url, f"/tmp/{fname}")
+          actual_sha = hashlib.sha256(open(f"/tmp/{fname}", "rb").read()).hexdigest()
+          if actual_sha != expected_sha:
+              print(f"FAIL: {fname} digest mismatch. Downloaded={actual_sha} manifest={expected_sha}", flush=True)
+              sys.exit(1)
+          print(f"OK: {fname} digest verified for e2e")
+          PY
+          # Install dagster and fixture deps, then run e2e.
+          . gate-env/bin/activate
+          uv pip install --index-url https://pypi.org/simple/ "dagster>=1.8.10" "duckdb>=0.10" "pytest>=8"
+          uv pip install --no-deps dist/dagster_ferry-*.tar.gz
+          cd "$RUNNER_TEMP"
+          python -m pytest "$GITHUB_WORKSPACE/integrations/dagster-ferry/tests/test_e2e_installed.py" -q
+
+  # -------------------------------------------------------------------
+  # Publish to TestPyPI (manual workflow_dispatch, dry_run false).
+  # Does NOT use skip-existing: duplicates fail loudly. A fresh version
+  # is required for each exercise.
+  # -------------------------------------------------------------------
+  publish-testpypi:
+    name: Publish to TestPyPI
+    runs-on: ubuntu-latest
+    needs: [check-ferry-core, compatibility, sdist-install]
+    if: github.event_name == 'workflow_dispatch' && !inputs.dry_run
+    environment:
+      name: testpypi-dagster-ferry
+      url: https://test.pypi.org/project/dagster-ferry/
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download validated dists
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: validated-dists
+          path: dist
+      - name: Verify SHA-256 manifest and file set
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          manifest_files=$(awk '{print $2}' SHA256SUMS | sort)
+          dir_files=$(for f in *; do [ -f "$f" ] && [ "$f" != "SHA256SUMS" ] && echo "$f"; done | sort)
+          if [ "$manifest_files" != "$dir_files" ]; then
+            echo "ERROR: directory contents do not match manifest subjects" >&2
+            echo "Manifest expects: $manifest_files" >&2
+            echo "Directory contains: $dir_files" >&2
+            exit 1
+          fi
+          rm SHA256SUMS
+      # pypa/gh-action-pypi-publish v1.14.2: no skip-existing so
+      # duplicates fail loudly.
+      - name: Publish to TestPyPI
+        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        with:
+          packages-dir: dist
+          repository-url: https://test.pypi.org/legacy/
+          print-hash: true
+          attestations: true
+
+  # -------------------------------------------------------------------
+  # Publish to production PyPI (dagster-ferry-v* tag PUSH only).
+  # Requires a reviewer on the pypi-dagster-ferry environment. No
+  # skip-existing: duplicates fail loudly. The tagged commit must be
+  # an ancestor of origin/main.
+  # -------------------------------------------------------------------
+  publish-pypi:
+    name: Publish to PyPI
+    runs-on: ubuntu-latest
+    needs: [check-ferry-core, compatibility, sdist-install]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/dagster-ferry-v')
+    environment:
+      name: pypi-dagster-ferry
+      url: https://pypi.org/project/dagster-ferry/
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify tagged commit is reachable from main
+        run: |
+          TAGGED_SHA="${GITHUB_SHA}"
+          if ! git merge-base --is-ancestor "$TAGGED_SHA" origin/main; then
+            echo "ERROR: tagged commit $TAGGED_SHA is not reachable from origin/main" >&2
+            echo "The tag must point at a commit that was merged via a reviewed PR." >&2
+            exit 1
+          fi
+          echo "Ancestry check OK: tagged commit is reachable from origin/main"
+      - name: Download validated dists
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: validated-dists
+          path: dist
+      - name: Verify SHA-256 manifest and file set
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          manifest_files=$(awk '{print $2}' SHA256SUMS | sort)
+          dir_files=$(for f in *; do [ -f "$f" ] && [ "$f" != "SHA256SUMS" ] && echo "$f"; done | sort)
+          if [ "$manifest_files" != "$dir_files" ]; then
+            echo "ERROR: directory contents do not match manifest subjects" >&2
+            echo "Manifest expects: $manifest_files" >&2
+            echo "Directory contains: $dir_files" >&2
+            exit 1
+          fi
+          rm SHA256SUMS
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        with:
+          packages-dir: dist
+          print-hash: true
+          attestations: true
+
+  # -------------------------------------------------------------------
+  # Post-release verification: verify published PyPI digests match
+  # the validated manifest. Then run the pinned official
+  # pypi-attestations verifier. It cryptographically verifies the
+  # attestation signature, Fulcio certificate chain, subject digest,
+  # and Rekor transparency evidence with the expected repository
+  # policy. Fail closed after bounded retries.
+  # -------------------------------------------------------------------
+  verify-pypi:
+    name: Verify PyPI release
+    runs-on: ubuntu-latest
+    needs: [publish-pypi]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/dagster-ferry-v')
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - name: Download validated dists (for manifest)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: validated-dists
+          path: validated
+      - name: Extract version from tag
+        id: ver
+        run: echo "version=${GITHUB_REF#refs/tags/dagster-ferry-v}" >> "$GITHUB_OUTPUT"
+      - name: Verify PyPI digests and provenance (fail closed)
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Install the official PyPI attestation verifier (pinned and
+          # hash-locked with its full transitive closure).
+          uv pip install --system --require-hashes --no-config \
+            --default-index https://pypi.org/simple/ \
+            -r ${{ github.workspace }}/.github/workflows/attest-verifier-constraints.txt
+          # Read the validated manifest and verify PyPI digests match.
+          python - <<'PY'
+          import json, os, sys, time, urllib.request
+          from urllib.error import HTTPError, URLError
+
+          version = os.environ["VERSION"]
+
+          # Read the validated manifest.
+          manifest = {}
+          with open("validated/SHA256SUMS") as f:
+              for line in f:
+                  digest, name = line.strip().split(None, 1)
+                  manifest[name] = digest
+          if len(manifest) != 2:
+              print(f"FAIL: manifest has {len(manifest)} files, expected 2", flush=True)
+              sys.exit(1)
+
+          # Query PyPI JSON for the exact version with retries.
+          url = f"https://pypi.org/pypi/dagster-ferry/{version}/json"
+          data = None
+          for i in range(10):
+              try:
+                  with urllib.request.urlopen(url, timeout=30) as resp:
+                      data = json.load(resp)
+                  break
+              except (HTTPError, URLError) as e:
+                  print(f"Attempt {i+1} failed: {e}", flush=True)
+                  if i == 9:
+                      print(f"FAIL: could not fetch PyPI JSON for dagster-ferry {version} after 10 attempts", flush=True)
+                      sys.exit(1)
+                  time.sleep(30)
+          if data is None:
+              print("FAIL: PyPI JSON fetch returned None", flush=True)
+              sys.exit(1)
+
+          # Map published filenames to their sha256 digests.
+          pypi_files = {f["filename"]: f["digests"].get("sha256", "") for f in data.get("urls", [])}
+          for name, expected_sha in manifest.items():
+              actual_sha = pypi_files.get(name)
+              if actual_sha is None:
+                  print(f"FAIL: {name} not found on PyPI for dagster-ferry {version}", flush=True)
+                  sys.exit(1)
+              if actual_sha != expected_sha:
+                  print(f"FAIL: {name} digest mismatch. PyPI={actual_sha} validated={expected_sha}", flush=True)
+                  sys.exit(1)
+              print(f"OK: {name} digest matches validated manifest")
+
+          # Write the exact validated filenames (one per line) for the
+          # provenance verifier step.
+          with open("/tmp/filenames.txt", "w") as f:
+              for name in manifest:
+                  f.write(name + "\n")
+          PY
+
+          # Build a Bash array of the exact validated filenames.
+          # Enforce exactly two entries.
+          mapfile -t validated_filenames < /tmp/filenames.txt
+          if [ "${#validated_filenames[@]}" -ne 2 ]; then
+            echo "FAIL: expected 2 validated filenames, got ${#validated_filenames[@]}" >&2
+            exit 1
+          fi
+
+          # Verify cryptographic provenance with the official
+          # pypi-attestations verifier (pinned to 0.0.30). The CLI
+          # accepts exactly one PYPI_FILE per invocation, so iterate
+          # over the two validated filenames and invoke once per file.
+          # Each file gets its own bounded 10-attempt retry loop for
+          # propagation. Fail immediately after retries for that file.
+          REPO="https://github.com/${GITHUB_REPOSITORY}"
+          for fn in "${validated_filenames[@]}"; do
+            echo "Verifying provenance for ${fn}..."
+            file_verified=false
+            for i in 1 2 3 4 5 6 7 8 9 10; do
+              if pypi-attestations verify pypi --repository "$REPO" \
+                "pypi:${fn}"; then
+                file_verified=true
+                echo "OK: ${fn} provenance verified"
+                break
+              fi
+              echo "Provenance attempt $i failed for ${fn}; waiting for propagation..."
+              sleep 30
+            done
+            if [ "$file_verified" != "true" ]; then
+              echo "FAIL: provenance verification for ${fn} failed after 10 attempts" >&2
+              echo "The release is already published and immutable. Yank it" >&2
+              echo "and cut a new version per docs/RELEASING-dagster-ferry.md." >&2
+              exit 1
+            fi
+          done
+          echo "Provenance verification complete for all files."
+      - name: Clean install from PyPI and import (with retries)
+        run: |
+          set -euo pipefail
+          uv venv verify-env
+          source verify-env/bin/activate
+          VERSION="${{ steps.ver.outputs.version }}"
+          installed=false
+          for i in 1 2 3 4 5; do
+            if uv pip install --no-cache "dagster-ferry==${VERSION}"; then
+              installed=true
+              break
+            fi
+            echo "Attempt $i failed; waiting for PyPI propagation..."
+            sleep 30
+          done
+          if [ "$installed" != "true" ]; then
+            echo "ERROR: failed to install dagster-ferry==${VERSION} from PyPI after 5 attempts" >&2
+            echo "The package may not have propagated yet, or the version may not exist." >&2
+            exit 1
+          fi
+          cd "$RUNNER_TEMP"
+          python -c "import dagster_ferry; print('PyPI OK', dagster_ferry.__version__, dagster_ferry.__all__)"
+
+  # -------------------------------------------------------------------
+  # Compatibility matrix: install the validated wheel across Python
+  # 3.10-3.13 x Dagster {1.8.10, latest}. Download the interpreter
+  # compatible ferry-core wheel, verify its digest against the gate
+  # manifest, and install it with --no-index --no-deps. Run the e2e
+  # suite from a neutral cwd.
+  # -------------------------------------------------------------------
+  compatibility:
+    name: Compatibility (py ${{ matrix.python }}, dagster ${{ matrix.dagster }})
+    runs-on: ubuntu-latest
+    needs: [check-ferry-core]
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+        dagster: ["1.8.10", "latest"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - name: Download validated dists
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: validated-dists
+          path: dist
+      - name: Download, verify, and install ferry-core wheel
+        env:
+          FERRY_CORE_MANIFEST: ${{ needs.check-ferry-core.outputs.ferry-core-manifest }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import base64, hashlib, json, os, sys, urllib.request
+          from packaging.utils import parse_wheel_filename
+
+          manifest = json.loads(base64.b64decode(os.environ["FERRY_CORE_MANIFEST"]))
+          version = manifest["version"]
+          files = manifest["files"]
+          from packaging.tags import sys_tags
+          sys_tag_set = set(sys_tags())
+          best = None
+          for fname, sha in files.items():
+              if not fname.endswith(".whl"):
+                  continue
+              try:
+                  wname, wver, wbuild, wtags = parse_wheel_filename(fname)
+              except Exception:
+                  continue
+              for tag in wtags:
+                  if tag in sys_tag_set:
+                      best = (fname, sha)
+                      break
+              if best:
+                  break
+          if best is None:
+              sdist_files = [(f, s) for f, s in files.items() if f.endswith(".tar.gz")]
+              if sdist_files:
+                  best = sdist_files[0]
+              else:
+                  print("FAIL: no compatible ferry-core wheel for this runner", flush=True)
+                  sys.exit(1)
+          fname, expected_sha = best
+          # Download and verify digest.
+          with urllib.request.urlopen(f"https://pypi.org/pypi/ferry-core/{version}/json", timeout=30) as resp:
+              data = json.load(resp)
+          url = next(f["url"] for f in data.get("urls", []) if f["filename"] == fname)
+          urllib.request.urlretrieve(url, f"/tmp/{fname}")
+          actual_sha = hashlib.sha256(open(f"/tmp/{fname}", "rb").read()).hexdigest()
+          if actual_sha != expected_sha:
+              print(f"FAIL: {fname} digest mismatch. Downloaded={actual_sha} manifest={expected_sha}", flush=True)
+              sys.exit(1)
+          print(f"OK: {fname} digest verified for compat cell")
+          PY
+      - name: Install validated wheel + verified ferry-core and run e2e
+        env:
+          DAGSTER_PIN: ${{ matrix.dagster }}
+          FERRY_CORE_MANIFEST: ${{ needs.check-ferry-core.outputs.ferry-core-manifest }}
+        run: |
+          set -euo pipefail
+          uv venv compat-env
+          . compat-env/bin/activate
+          if [ "$DAGSTER_PIN" = "latest" ]; then
+            uv pip install --upgrade dagster
+          else
+            uv pip install "dagster==$DAGSTER_PIN"
+          fi
+          # Install the verified local ferry-core wheel with --no-index.
+          FERRY_CORE_WHEEL=$(python -c "
+          import base64, json, os
+          from packaging.utils import parse_wheel_filename
+          manifest = json.loads(base64.b64decode(os.environ['FERRY_CORE_MANIFEST']))
+          files = manifest['files']
+          from packaging.tags import sys_tags
+          sys_tag_set = set(sys_tags())
+          best = None
+          for fname, sha in files.items():
+              if not fname.endswith('.whl'): continue
+              try:
+                  wname, wver, wbuild, wtags = parse_wheel_filename(fname)
+              except Exception: continue
+              for tag in wtags:
+                  if tag in sys_tag_set:
+                      best = fname; break
+              if best: break
+          if best is None:
+              sdists = [f for f in files if f.endswith('.tar.gz')]
+              best = sdists[0] if sdists else None
+          print(f'/tmp/{best}')
+          ")
+          uv pip install --no-index --no-deps "$FERRY_CORE_WHEEL"
+          uv pip install "duckdb>=0.10" "pytest>=8"
+          uv pip install --no-deps dist/dagster_ferry-*-py3-none-any.whl
+          cd "$RUNNER_TEMP"
+          python -m pytest "$GITHUB_WORKSPACE/integrations/dagster-ferry/tests/test_e2e_installed.py" -q
+
+  # -------------------------------------------------------------------
+  # Sdist clean install: one cell (py 3.12) installing from the
+  # validated sdist with deps from production PyPI. Downloads the
+  # verified ferry-core wheel and installs it with --no-index --no-deps.
+  # -------------------------------------------------------------------
+  sdist-install:
+    name: Sdist clean install (py 3.12)
+    runs-on: ubuntu-latest
+    needs: [check-ferry-core]
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - name: Download validated dists
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: validated-dists
+          path: dist
+      - name: Download, verify, and install ferry-core wheel
+        env:
+          FERRY_CORE_MANIFEST: ${{ needs.check-ferry-core.outputs.ferry-core-manifest }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import base64, hashlib, json, os, sys, urllib.request
+          from packaging.utils import parse_wheel_filename
+
+          manifest = json.loads(base64.b64decode(os.environ["FERRY_CORE_MANIFEST"]))
+          version = manifest["version"]
+          files = manifest["files"]
+          from packaging.tags import sys_tags
+          sys_tag_set = set(sys_tags())
+          best = None
+          for fname, sha in files.items():
+              if not fname.endswith(".whl"): continue
+              try:
+                  wname, wver, wbuild, wtags = parse_wheel_filename(fname)
+              except Exception: continue
+              for tag in wtags:
+                  if tag in sys_tag_set:
+                      best = (fname, sha); break
+              if best: break
+          if best is None:
+              sdist_files = [(f, s) for f, s in files.items() if f.endswith(".tar.gz")]
+              if sdist_files:
+                  best = sdist_files[0]
+              else:
+                  print("FAIL: no compatible ferry-core wheel for this runner", flush=True)
+                  sys.exit(1)
+          fname, expected_sha = best
+          with urllib.request.urlopen(f"https://pypi.org/pypi/ferry-core/{version}/json", timeout=30) as resp:
+              data = json.load(resp)
+          url = next(f["url"] for f in data.get("urls", []) if f["filename"] == fname)
+          urllib.request.urlretrieve(url, f"/tmp/{fname}")
+          actual_sha = hashlib.sha256(open(f"/tmp/{fname}", "rb").read()).hexdigest()
+          if actual_sha != expected_sha:
+              print(f"FAIL: {fname} digest mismatch. Downloaded={actual_sha} manifest={expected_sha}", flush=True)
+              sys.exit(1)
+          print(f"OK: {fname} digest verified for sdist-install cell")
+          PY
+      - name: Install validated sdist + verified ferry-core and run e2e
+        env:
+          FERRY_CORE_MANIFEST: ${{ needs.check-ferry-core.outputs.ferry-core-manifest }}
+        run: |
+          set -euo pipefail
+          uv venv sdist-env
+          . sdist-env/bin/activate
+          uv pip install "dagster>=1.8.10" "duckdb>=0.10" "pytest>=8"
+          # Install the verified local ferry-core wheel with --no-index.
+          FERRY_CORE_WHEEL=$(python -c "
+          import base64, json, os
+          from packaging.utils import parse_wheel_filename
+          manifest = json.loads(base64.b64decode(os.environ['FERRY_CORE_MANIFEST']))
+          files = manifest['files']
+          from packaging.tags import sys_tags
+          sys_tag_set = set(sys_tags())
+          best = None
+          for fname, sha in files.items():
+              if not fname.endswith('.whl'): continue
+              try:
+                  wname, wver, wbuild, wtags = parse_wheel_filename(fname)
+              except Exception: continue
+              for tag in wtags:
+                  if tag in sys_tag_set:
+                      best = fname; break
+              if best: break
+          if best is None:
+              sdists = [f for f in files if f.endswith('.tar.gz')]
+              best = sdists[0] if sdists else None
+          print(f'/tmp/{best}')
+          ")
+          uv pip install --no-index --no-deps "$FERRY_CORE_WHEEL"
+          # Install the validated sdist (deps already installed above).
+          uv pip install --no-deps dist/dagster_ferry-*.tar.gz
+          cd "$RUNNER_TEMP"
+          python -m pytest "$GITHUB_WORKSPACE/integrations/dagster-ferry/tests/test_e2e_installed.py" -q
