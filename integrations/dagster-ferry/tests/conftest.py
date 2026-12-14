@@ -267,6 +267,36 @@ def ferry_multi_sync_project(tmp_path: Path, ferry_source_db: Path) -> Path:
 
 
 @pytest.fixture
+def ferry_failing_project(tmp_path: Path, ferry_source_db: Path) -> Path:
+    """A real Ferry project whose sync queries a non-existent table.
+
+    Discovery succeeds (the YAML is well-formed), but ``Project.run``
+    raises ``ferry.SourceError`` (a ``FerryError`` subclass). The SQL
+    references a table that does not exist in the DuckDB source. The
+    failure is fully network-free: DuckDB is embedded. Used to prove
+    native runtime failures propagate through Dagster's boundary against
+    a real ``ferry.SyncResult`` path, not a fake.
+    """
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    state_path = tmp_path / "state.db"
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    _write_ferry_yml(project_dir, ferry_source_db, state_path)
+    syncs_dir = project_dir / "syncs"
+    syncs_dir.mkdir()
+    _write_sync(
+        syncs_dir,
+        "broken_sync",
+        description="Queries a missing table",
+        tags=["team_a"],
+        sql="SELECT id FROM missing_table ORDER BY id",
+        output_dir=out_dir,
+    )
+    return project_dir
+
+
+@pytest.fixture
 def ferry_empty_syncs_project(tmp_path: Path, ferry_source_db: Path) -> Path:
     """A real Ferry project with no syncs."""
     project_dir = tmp_path / "project"

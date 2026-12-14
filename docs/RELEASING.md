@@ -10,6 +10,14 @@ It builds wheels and an sdist once, validates them, and publishes them
 through GitHub Trusted Publishing (OIDC). No long-lived API tokens are
 stored in the repository.
 
+> **dagster-ferry**: the Dagster integration package has its own separate
+> release pipeline documented in [RELEASING-dagster-ferry.md](RELEASING-dagster-ferry.md).
+> It uses a `dagster-ferry-v*` tag namespace and distinct GitHub
+> environments (`testpypi-dagster-ferry`, `pypi-dagster-ferry`).
+> **Publish ferry-core first**: dagster-ferry depends on
+> `ferry-core>=0.2.0` and its release workflow gates on ferry-core being
+> available on production PyPI.
+
 ## Supported targets
 
 | Platform | Target | Wheel tag |
